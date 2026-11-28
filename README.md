@@ -1,10 +1,14 @@
-# THIS REPOSITORY HAS BEEN ARCHIVED. See https://github.com/p-e-w/heretic/issues/601 for more information.
+> [!IMPORTANT]
+> **This is Heretic-NeXT — the community-maintained continuation of [Heretic](https://github.com/p-e-w/heretic).**
+> The [original repository](https://github.com/p-e-w/heretic) was archived by its author in November 2026 (see [the original announcement](https://github.com/p-e-w/heretic/issues/601) for more information).
+> Development now lives here, maintained independently by the community — the original author is not involved in this fork.
+> **Issues, pull requests, and commits are warmly welcomed.** See [Continuing Heretic](#continuing-heretic) below.
 
 <div align="center">
 
 <img width="128" alt="Heretic logo" src="https://github.com/user-attachments/assets/df5f2840-2f92-4991-aa57-252747d7182e" />
 
-# Heretic
+# Heretic-NeXT
 
 ### Training-free language model modification
 
@@ -25,6 +29,23 @@ All in an afternoon, on your gaming PC.
 [![#1 Repository of the Day](https://trendshift.io/api/badge/repositories/20538)](https://trendshift.io/repositories/20538)&nbsp;&nbsp;&nbsp;&nbsp;
 [![Model and download statistics](https://github.com/user-attachments/assets/c9b5a660-7ef9-43c7-991c-fd9d63ea8bd8)](https://heretic.sdad.pro/)
 
+&nbsp;
+
+## Continuing Heretic
+
+Heretic was created by [Philipp Emanuel Weidmann](https://github.com/p-e-w) and first released in November 2025. It quickly grew into one of the most widely used tools of its kind, and the community published [thousands of models](https://huggingface.co/models?other=heretic) created with it. In November 2026, the [original repository](https://github.com/p-e-w/heretic) was archived, and its development stopped.
+
+**Heretic-NeXT picks up where the original left off.** This repository is a community-maintained fork of Heretic, created so that the project does not end with the archive of the original. It is developed and maintained independently by the people who use it — the original author is not involved in, affiliated with, a sponsor of, or endorsing this fork. All credit for creating Heretic — the code, the ideas, and the documentation — belongs to the original author and the project's contributors, and this fork is committed to preserving that history intact.
+
+What that means in practice:
+
+* **Development continues here.** Bug fixes, dependency updates, support for new model architectures, and new features are landed, reviewed, and released in this repository.
+* **The original repository remains archived** as a historical record. Please open issues and pull requests here rather than there.
+* **Compatibility is preserved.** Models, configuration files, scorer plugins, and reproducibility manifests created with Heretic keep working with Heretic-NeXT.
+
+**Contributions are what make a continuation possible.** Because this fork is maintained by the community, every contribution directly shapes where the project goes next: bug reports, documentation improvements, new scorers and modifiers, and code of any size are all equally welcome. Fork this repository, create a branch, and send your commits — or hop on the Discord and discuss your ideas first. There is no contribution too small.
+
+&nbsp;
 
 ## Modify any LLM that you can run on your hardware[^1]
 
@@ -231,32 +252,35 @@ exists on Hugging Face.
 Unlike lots of AI-related software today (and indeed lots of software in general),
 Heretic is **not** "vibe-coded".
 
-All of [my](https://github.com/p-e-w) commits to this project until November 2026
-were written 100% by hand, the way I have been doing programming for decades.
-I have been using LLM assistance *very* sparingly since. While many Heretic contributors
-use coding agents, I carefully review every single line of code that I merge.
-There's no "LGTM" here!
+All of [the original author's](https://github.com/p-e-w) commits to Heretic until
+November 2026 were written 100% by hand, the way they have been programming for
+decades, and LLM assistance has been used *very* sparingly since. While many Heretic
+contributors use coding agents, every single line of code merged into the project
+is carefully reviewed by a human. There's no "LGTM" here!
 
-Don't believe me? Check out [this pull request](https://github.com/p-e-w/heretic/pull/53),
+Don't believe it? Check out [this pull request](https://github.com/p-e-w/heretic/pull/53),
 which accumulated **almost 350 human-written comments** over more than 7 months
-as we discussed the implementation.
-And [here is another PR](https://github.com/p-e-w/heretic/pull/191) with
+as the implementation was discussed. And [here is another PR](https://github.com/p-e-w/heretic/pull/191) with
 **more than 200 comments.**
 
-I am the opposite of a luddite and I have used agents liberally for other projects,
-but I am proud of the code I write and so far can't quite bring myself to let a machine
-write it for me in a project I care so much about. As a result, Heretic has a lean,
-relatively simple codebase that in my opinion, and in that of some others,
-is a pleasure to work on.
+None of this is luddism — agents are used liberally in other projects, and plenty
+of Heretic contributors code with them every day. It is about taking pride in a
+lean, relatively simple codebase that, in the opinion of the original author and
+of some others, is a pleasure to work on. Heretic-NeXT is committed to keeping
+that culture alive as the project moves forward.
 
-If you like that, join us! Hop on the Discord and tell us about your ideas for
-improvements, or directly file an issue or open a PR.
+And that culture runs on people. **Contributions and commits are warmly welcomed** —
+whether it's a one-line fix, a new scorer plugin, or a whole new feature, every
+change is reviewed with care and every contributor is welcome. If you like what
+you see, join us! Hop on the Discord and tell us about your ideas for improvements,
+or directly file an issue or open a PR in this repository. As a community-maintained
+project, it is people like you who decide where Heretic goes next.
 
 
 ## Prior art
 
-I'm aware of the following implementations of abliteration techniques
-that were publicly available when Heretic was first released (November 2025):
+For the record, the following implementations of abliteration techniques were
+publicly available when Heretic was first released (November 2025):
 
 * [AutoAbliteration](https://huggingface.co/posts/mlabonne/714992455492422)
 * [abliterator.py](https://github.com/FailSpy/abliterator)
@@ -284,7 +308,8 @@ The development of Heretic was informed by:
 
 ## Citation
 
-If you use Heretic for your research, please cite it using the following BibTeX entry:
+If you use Heretic or Heretic-NeXT for your research, please cite it using the
+following BibTeX entry:
 
 ```bibtex
 @misc{heretic,
@@ -301,6 +326,7 @@ If you use Heretic for your research, please cite it using the following BibTeX 
 ## License
 
 Copyright &copy; 2025-2026  Philipp Emanuel Weidmann (<pew@worldwidemann.com>) + contributors
+Copyright &copy; 2026  the Heretic-NeXT contributors
 
 This program is free software: you can redistribute it and/or modify
 it under the terms of the GNU Affero General Public License as published by
@@ -317,10 +343,3 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 **By contributing to this project, you agree to release your
 contributions under the same license.**
-
-
-&nbsp;
-
-&nbsp;
-
-&nbsp;
