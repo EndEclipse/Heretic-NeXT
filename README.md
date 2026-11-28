@@ -15,19 +15,9 @@
 **Remove censorship**, suppress slop, reduce sycophancy, and more.<br>
 All in an afternoon, on your gaming PC.
 
-[![Discord](https://img.shields.io/discord/1447831134212984903?color=5865F2&label=discord&labelColor=black&logo=discord&logoColor=white&style=for-the-badge)](https://discord.gg/gdXc48gSyT)&nbsp;&nbsp;&nbsp;&nbsp;
-[![Matrix](https://img.shields.io/badge/Matrix-black?logo=matrix&style=for-the-badge)](https://matrix.to/#/#heretic:matrix.org)&nbsp;&nbsp;&nbsp;
-[![Follow us on Hugging Face](https://huggingface.co/datasets/huggingface/badges/resolve/main/follow-us-on-hf-md-dark.svg)](https://huggingface.co/heretic-org)&nbsp;&nbsp;&nbsp;
-[![Codeberg mirror](https://img.shields.io/badge/Codeberg%20mirror-black?logo=codeberg&style=for-the-badge)](https://codeberg.org/p-e-w/heretic)
-
 </div>
 
 -----
-
-&nbsp;
-
-[![#1 Repository of the Day](https://trendshift.io/api/badge/repositories/20538)](https://trendshift.io/repositories/20538)&nbsp;&nbsp;&nbsp;&nbsp;
-[![Model and download statistics](https://github.com/user-attachments/assets/c9b5a660-7ef9-43c7-991c-fd9d63ea8bd8)](https://heretic.sdad.pro/)
 
 &nbsp;
 
@@ -43,7 +33,7 @@ What that means in practice:
 * **The original repository remains archived** as a historical record. Please open issues and pull requests here rather than there.
 * **Compatibility is preserved.** Models, configuration files, scorer plugins, and reproducibility manifests created with Heretic keep working with Heretic-NeXT.
 
-**Contributions are what make a continuation possible.** Because this fork is maintained by the community, every contribution directly shapes where the project goes next: bug reports, documentation improvements, new scorers and modifiers, and code of any size are all equally welcome. Fork this repository, create a branch, and send your commits — or hop on the Discord and discuss your ideas first. There is no contribution too small.
+**Contributions are what make a continuation possible.** Because this fork is maintained by the community, every contribution directly shapes where the project goes next: bug reports, documentation improvements, new scorers and modifiers, and code of any size are all equally welcome. Fork this repository, create a branch, and send your commits — or open an issue first to discuss your ideas. There is no contribution too small.
 
 &nbsp;
 
@@ -230,10 +220,12 @@ Many people have uploaded models with reproducibility information to Hugging Fac
 Since a reproduction manifest is only around 9 kilobytes in size, these manifests
 form a portable library of models that can be reproduced at will.
 
-### That library is called the Heretic Grimoire. You can view it [here](https://huggingface.co/spaces/heretic-org/Heretic-Grimoire).
+### That library is called the Heretic Grimoire.
 
-But you don't have to rely on an externally hosted web application to access the
-library of manifests: The Grimoire is fundamentally designed as a *distributed* system,
+The original project offered a web application for browsing the Grimoire; Heretic-NeXT
+does not host its own copy (yet). But you don't have to rely on an externally hosted
+web application to access the library of manifests: The Grimoire is fundamentally
+designed as a *distributed* system,
 and you can fetch your own local copies of publicly available manifests from
 Hugging Face whenever you want by running
 
@@ -272,8 +264,8 @@ that culture alive as the project moves forward.
 And that culture runs on people. **Contributions and commits are warmly welcomed** —
 whether it's a one-line fix, a new scorer plugin, or a whole new feature, every
 change is reviewed with care and every contributor is welcome. If you like what
-you see, join us! Hop on the Discord and tell us about your ideas for improvements,
-or directly file an issue or open a PR in this repository. As a community-maintained
+you see, join us! Tell us about your ideas for improvements by filing an issue,
+or directly open a PR in this repository. As a community-maintained
 project, it is people like you who decide where Heretic goes next.
 
 
