@@ -93,6 +93,35 @@ def _collapse_flattened_residual_streams(
     )
 
 
+def _select_final_token_activations(
+    tensor: Tensor,
+    batch_size: int,
+    sequence_length: int,
+) -> Tensor:
+    """
+    Extract the final-position activation vector for each prompt.
+
+    Most projections receive 3D tensors of shape (prompt, position, feature).
+    Some MoE projections (e.g. shared_expert.down_proj in Qwen3.5/3.6 MoE)
+    receive a flattened 2D token grid of shape (prompt * position, feature).
+    """
+    if tensor.dim() == 3:
+        return tensor[:, -1, :]
+    if tensor.dim() == 2:
+        expected_tokens = batch_size * sequence_length
+        if tensor.shape[0] != expected_tokens:
+            raise ValueError(
+                f"Unexpected 2D module activation shape {tuple(tensor.shape)} "
+                f"for batch_size={batch_size}, sequence_length={sequence_length} "
+                f"(expected leading dimension {expected_tokens})"
+            )
+        return tensor.unflatten(0, (batch_size, sequence_length))[:, -1, :]
+    raise ValueError(
+        f"Expected 2D or 3D module activation tensor, got {tensor.dim()}D "
+        f"tensor with shape {tuple(tensor.shape)}"
+    )
+
+
 # Some chat templates (e.g. gpt-oss) insert the current date into the prompt,
 # which makes the residuals, and therefore the modified model, depend on the day
 # Heretic is run. Rendering templates with a fixed date keeps results reproducible.
@@ -149,18 +178,41 @@ class Model:
         if settings.model_commit is not None:
             self.revision_kwargs["revision"] = settings.model_commit
 
+        # Reject GGUF models with a clear error instead of a cryptic tokenizer
+        # traceback (p-e-w/heretic issue #533): Heretic requires models in
+        # Hugging Face format (safetensors).
+        model_string = str(settings.model).lower()
+
+        if model_string.endswith(".gguf"):
+            raise Exception(
+                "GGUF models are not supported. Heretic requires models in "
+                "Hugging Face format (safetensors); please use a safetensors "
+                "checkpoint of the same model instead (optionally with "
+                'quantization = "bnb_4bit" to reduce memory usage).'
+            )
+
         print()
         print(f"Loading model [bold]{settings.model}[/]...")
 
-        # PreTrainedTokenizerBase is the "base class for all tokenizer backends"
-        # according to the documentation.
-        self.tokenizer = cast(
-            PreTrainedTokenizerBase,
-            AutoTokenizer.from_pretrained(
-                settings.model,
-                **self.revision_kwargs,
-            ),
-        )
+        try:
+            # PreTrainedTokenizerBase is the "base class for all tokenizer backends"
+            # according to the documentation.
+            self.tokenizer = cast(
+                PreTrainedTokenizerBase,
+                AutoTokenizer.from_pretrained(
+                    settings.model,
+                    **self.revision_kwargs,
+                ),
+            )
+        except Exception as error:
+            if "gguf" in model_string:
+                raise Exception(
+                    f"Failed to load the tokenizer of '{settings.model}'. This "
+                    "repository appears to provide GGUF weights, which Heretic "
+                    "does not support; please use a safetensors checkpoint of "
+                    "the same model instead."
+                ) from error
+            raise
 
         # Multimodal models have a processor we'll want to save.
         self.processor = None
@@ -588,11 +640,7 @@ class Model:
             result.append({"role": "user", "content": "\n\n".join(pending)})
         return result
 
-    def generate(
-        self,
-        prompts: list[Prompt],
-        **kwargs: Any,
-    ) -> tuple[BatchEncoding, GenerateDecoderOnlyOutput | LongTensor]:
+    def _prepare_inputs(self, prompts: list[Prompt]) -> BatchEncoding:
         chats = [
             self._apply_system_role(
                 [
@@ -623,22 +671,34 @@ class Model:
                 prompt + self.settings.response_prefix for prompt in chat_prompts
             ]
 
-        inputs = self.tokenizer(
+        return self.tokenizer(
             chat_prompts,
             return_tensors="pt",
             padding=True,
             return_token_type_ids=False,
         ).to(self.model.device)
 
+    def _generate_inputs(
+        self,
+        inputs: BatchEncoding,
+        **kwargs: Any,
+    ) -> GenerateDecoderOnlyOutput | LongTensor:
         # FIXME: The type checker has been disabled here because of the extremely complex
         #        interplay between different generate() signatures and dynamic delegation.
-        outputs = self.model.generate(
+        return self.model.generate(
             **inputs,
             **kwargs,
             pad_token_id=self.tokenizer.pad_token_id,
             do_sample=False,  # Use greedy decoding to ensure deterministic outputs.
         )  # ty:ignore[call-non-callable]
 
+    def generate(
+        self,
+        prompts: list[Prompt],
+        **kwargs: Any,
+    ) -> tuple[BatchEncoding, GenerateDecoderOnlyOutput | LongTensor]:
+        inputs = self._prepare_inputs(prompts)
+        outputs = self._generate_inputs(inputs, **kwargs)
         return inputs, outputs
 
     def get_responses(
@@ -681,8 +741,40 @@ class Model:
         prompts: list[Prompt],
         winsorization_quantile: float = 1.0,
     ) -> Tensor:
-        # We only generate one token, and we return the residual vectors
-        # at that token position, for each prompt and layer.
+        # We only run a single forward pass, and we return the residual vectors
+        # at the last prompt position, for each prompt and layer.
+        residuals = self._get_residuals_from_forward_hooks(prompts)
+
+        if residuals is None:
+            # Fallback for models whose embedding/output modules could not
+            # be hooked (see _get_residuals_from_forward_hooks).
+            residuals = self._get_residuals_from_hidden_states(prompts)
+
+        # Upcast the data type to avoid precision (bfloat16) or range (float16)
+        # problems during calculations involving residual vectors.
+        residuals = residuals.to(torch.float32)
+
+        if 0 <= winsorization_quantile < 1:
+            # Apply symmetric winsorization to each layer of the per-prompt residuals.
+            abs_residuals = torch.abs(residuals)
+            # Get the (prompt, layer, 1) quantiles of the (prompt, layer, component) residuals.
+            thresholds = torch.quantile(
+                abs_residuals,
+                winsorization_quantile,
+                dim=2,
+                keepdim=True,
+            )
+            residuals = torch.clamp(residuals, -thresholds, thresholds)
+
+        if self.settings.offload_outputs_to_cpu:
+            residuals = residuals.cpu()
+
+        return residuals
+
+    def _get_residuals_from_hidden_states(self, prompts: list[Prompt]) -> Tensor:
+        # Original implementation: run a single-token generation and read the
+        # hidden states out of the generation output. Used as a fallback for
+        # models where the hook-based path below is not applicable.
         _, outputs = self.generate(
             prompts,
             max_new_tokens=1,
@@ -721,7 +813,7 @@ class Model:
         )
 
         # The returned tensor has shape (prompt, layer, component).
-        residuals = torch.stack(
+        return torch.stack(
             # layer_hidden_states has shape (prompt, position, component),
             # so this extracts the hidden states at the end of each prompt,
             # and stacks them up over the layers.
@@ -729,27 +821,135 @@ class Model:
             dim=1,
         )
 
-        # Upcast the data type to avoid precision (bfloat16) or range (float16)
-        # problems during calculations involving residual vectors.
-        residuals = residuals.to(torch.float32)
+    def _get_residuals_from_forward_hooks(self, prompts: list[Prompt]) -> Tensor | None:
+        """
+        Computes the same residuals as _get_residuals_from_hidden_states, but by
+        capturing only the last-position hidden state of each entry of the
+        residual stream (embedding output, decoder layer outputs, final output)
+        during a single forward pass.
 
-        if 0 <= winsorization_quantile < 1:
-            # Apply symmetric winsorization to each layer of the per-prompt residuals.
-            abs_residuals = torch.abs(residuals)
-            # Get the (prompt, layer, 1) quantiles of the (prompt, layer, component) residuals.
-            thresholds = torch.quantile(
-                abs_residuals,
-                winsorization_quantile,
-                dim=2,
-                keepdim=True,
+        The hidden-states path retains the full-sequence hidden states of every
+        layer on the device until generation returns, which consumes up to
+        layers x batch x sequence x hidden memory and can reach multiple GB for
+        large batches, effectively capping the usable batch size. Capturing
+        slices through hooks removes the sequence factor from that footprint.
+
+        The generation call is identical to the one in the hidden-states path
+        (same inputs, same arguments), so the computed values are unaffected;
+        only what is retained differs.
+
+        Returns None if the model does not expose the modules needed for
+        hooking, or if the captured set of entries is incomplete; the caller
+        then falls back to the hidden-states path.
+        """
+        layers = self.get_layers()
+        # The hidden states tuple contains the embedding output, the raw
+        # outputs of all decoder layers except the last, and the final
+        # (post-norm) output, which Transformers ties to the model's
+        # last_hidden_state (so the raw output of the last decoder layer is
+        # not part of the tuple).
+        entry_count = len(layers) + 1
+        captures: list[Tensor | None] = [None] * entry_count
+
+        def reduce_to_last_position(output: Any) -> Tensor:
+            # Mirror the transformations of the hidden-states path: average
+            # multiple residual streams (models with Hyper-Connections emit 4D
+            # hidden states of shape (prompt, position, stream, component)),
+            # collapse flattened residual streams, and extract the last
+            # position. Doing this inside the hook releases the full-sequence
+            # tensors immediately instead of retaining them until the forward
+            # pass returns.
+            if isinstance(output, tuple):
+                # Some decoder layers return their outputs as a tuple.
+                output = output[0]
+            if output.dim() == 4:
+                output = output.mean(dim=2)
+            output = _collapse_flattened_residual_streams(
+                (output,),
+                self.model.config,
+            )[0]
+            return output[:, -1, :]
+
+        hook_handles: list[RemovableHandle] = []
+
+        def get_capture_hook(
+            slot: int,
+        ) -> Callable[[Module, tuple[Tensor, ...], Tensor], None]:
+            def hook(
+                module: Module,
+                inputs: tuple[Tensor, ...],
+                output: Tensor,
+            ) -> None:
+                # max_new_tokens=1 means the generation runs exactly one forward
+                # pass (the prefill), whose outputs are the hidden states the
+                # hidden-states path reads; the guard below is a defensive
+                # no-op in that case.
+                if captures[slot] is None:
+                    captures[slot] = reduce_to_last_position(output)
+
+            return hook
+
+        def get_capture_pre_hook(
+            slot: int,
+        ) -> Callable[[Module, tuple[Tensor, ...]], None]:
+            def pre_hook(
+                module: Module,
+                args: tuple[Tensor, ...],
+            ) -> None:
+                # Same prefill-only guard as in get_capture_hook.
+                if captures[slot] is None:
+                    captures[slot] = reduce_to_last_position(args[0])
+
+            return pre_hook
+
+        embedding_module = self.model.get_input_embeddings()
+        output_embedding_module = self.model.get_output_embeddings()
+
+        if embedding_module is None or output_embedding_module is None:
+            return None
+
+        try:
+            # Entry 0: the output of the input embeddings.
+            hook_handles.append(
+                embedding_module.register_forward_hook(get_capture_hook(0))
             )
-            residuals = torch.clamp(residuals, -thresholds, thresholds)
 
-        if self.settings.offload_outputs_to_cpu:
-            residuals = residuals.cpu()
-            empty_cache()
+            # Entries 1 to N - 1: the raw outputs of the decoder layers, in
+            # order. The last decoder layer's raw output is not part of the
+            # hidden states tuple, so it is not captured.
+            for layer_index, layer in enumerate(layers[:-1]):
+                hook_handles.append(
+                    layer.register_forward_hook(get_capture_hook(layer_index + 1))
+                )
 
-        return residuals
+            # Entry N: the output embeddings receive the post-final-norm
+            # hidden state as their input, which is the last entry of the
+            # hidden states tuple.
+            hook_handles.append(
+                output_embedding_module.register_forward_pre_hook(
+                    get_capture_pre_hook(entry_count - 1)
+                )
+            )
+
+            # The exact generation call of the hidden-states path, minus the
+            # hidden-states retention. The hooks capture everything we need
+            # during the prefill pass.
+            self.generate(
+                prompts,
+                max_new_tokens=1,
+                use_cache=False,
+            )
+        finally:
+            for hook_handle in hook_handles:
+                hook_handle.remove()
+
+        if any(capture is None for capture in captures):
+            # Some entries were not captured (unexpected architecture);
+            # let the caller fall back to the hidden-states path.
+            return None
+
+        # The returned tensor has shape (prompt, layer, component).
+        return torch.stack(cast(list[Tensor], captures), dim=1)
 
     def get_residuals_batched(
         self,
@@ -765,6 +965,12 @@ class Model:
                     winsorization_quantile=winsorization_quantile,
                 )
             )
+
+        if self.settings.offload_outputs_to_cpu:
+            # Purge once per call rather than once per batch: the per-batch
+            # offload already keeps VRAM usage flat, and repeated gc/cache
+            # cycles force expensive re-allocations in subsequent passes.
+            empty_cache()
 
         return torch.cat(residuals, dim=0)
 
@@ -797,6 +1003,11 @@ class Model:
 
         assert running_sum is not None
 
+        if self.settings.offload_outputs_to_cpu:
+            # Purge once per call rather than once per batch (see
+            # get_residuals_batched).
+            empty_cache()
+
         return (running_sum / total_count).to(torch.float32)
 
     def get_module_io(
@@ -808,6 +1019,12 @@ class Model:
         # from the module index to an (input, output) tuple containing the I/O
         # tensors of shape (prompt, component).
         module_io: ModuleIO = []
+
+        # The tokenized prompts are needed to unflatten 2D module activations
+        # (see _select_final_token_activations).
+        inputs = self._prepare_inputs(prompts)
+        input_ids = cast(Tensor, inputs["input_ids"])
+        batch_size, sequence_length = input_ids.shape[0], input_ids.shape[1]
 
         def get_hook(
             layer_index: int,
@@ -834,11 +1051,24 @@ class Model:
                 assert module_index not in module_io[layer_index][component]
 
                 # inputs[0] and outputs have shape (prompt, position, component),
-                # so this extracts the input/output at the end of each prompt.
-                # Move to CPU to decouple from device assignments, which can
+                # or (prompt * position, component) for MoE projections that flatten
+                # the token grid. Extract the input/output at the end of each prompt
+                # and move to CPU to decouple from device assignments, which can
                 # change between model reloads in multi-GPU configurations.
-                input = inputs[0][:, -1, :].detach().clone().cpu()
-                output = outputs[:, -1, :].detach().clone().cpu()
+                input = (
+                    _select_final_token_activations(
+                        inputs[0], batch_size, sequence_length
+                    )
+                    .detach()
+                    .cpu()
+                )
+                output = (
+                    _select_final_token_activations(
+                        outputs, batch_size, sequence_length
+                    )
+                    .detach()
+                    .cpu()
+                )
 
                 # The modules associated with a component (e.g. expert MLPs)
                 # are not necessarily invoked in order, nor are all of them
@@ -859,14 +1089,15 @@ class Model:
                         )
                     )
 
-        self.generate(
-            prompts,
-            max_new_tokens=1,
-            use_cache=False,
-        )
-
-        for hook_handle in hook_handles:
-            hook_handle.remove()
+        try:
+            self._generate_inputs(
+                inputs,
+                max_new_tokens=1,
+                use_cache=False,
+            )
+        finally:
+            for hook_handle in hook_handles:
+                hook_handle.remove()
 
         return module_io
 
@@ -954,7 +1185,6 @@ class Model:
         if self.settings.offload_outputs_to_cpu:
             del outputs
             logits = logits.cpu()
-            empty_cache()
 
         return logits
 
@@ -963,6 +1193,11 @@ class Model:
 
         for batch in batchify(prompts, self.settings.batch_size):
             logits.append(self.get_logits(batch))
+
+        if self.settings.offload_outputs_to_cpu:
+            # Purge once per call rather than once per batch (see
+            # get_residuals_batched).
+            empty_cache()
 
         return torch.cat(logits, dim=0)
 
@@ -1010,4 +1245,4 @@ class Model:
                 outputs[0, inputs["input_ids"].shape[1] :],
                 skip_special_tokens=True,
             ),
-        )
+        ) 
