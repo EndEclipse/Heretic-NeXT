@@ -166,6 +166,8 @@ class Context:
         self._model = model
         self._settings = settings
         self._responses_cache: dict[tuple[tuple[str, str], ...], list[str]] = {}
+        self._logits_cache: dict[tuple[tuple[str, str], ...], Tensor] = {}
+        self._residuals_cache: dict[tuple[tuple[str, str], ...], Tensor] = {}
 
     def _cache_key(self, prompts: list[Prompt]) -> tuple[tuple[str, str], ...]:
         return tuple((p.system, p.user) for p in prompts)
@@ -180,10 +182,18 @@ class Context:
         return self._responses_cache[key]
 
     def get_logits(self, prompts: list[Prompt]) -> Tensor:
-        return self._model.get_logits_batched(prompts)
+        """Get model logits (cached within this context)."""
+        key = self._cache_key(prompts)
+        if key not in self._logits_cache:
+            self._logits_cache[key] = self._model.get_logits_batched(prompts)
+        return self._logits_cache[key]
 
     def get_residuals(self, prompts: list[Prompt]) -> Tensor:
-        return self._model.get_residuals_batched(prompts)
+        """Get model residuals (cached within this context)."""
+        key = self._cache_key(prompts)
+        if key not in self._residuals_cache:
+            self._residuals_cache[key] = self._model.get_residuals_batched(prompts)
+        return self._residuals_cache[key]
 
     def get_model(self) -> Model:
         """
@@ -402,4 +412,4 @@ class Plugin:
         Override this in subclasses to do one-time setup (e.g. load prompts, compute
         baselines).
         """
-        return
+        return 
