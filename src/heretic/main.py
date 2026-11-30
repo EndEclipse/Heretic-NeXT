@@ -60,8 +60,6 @@ from pathlib import Path
 from typing import Any, cast
 
 import huggingface_hub
-import IPython
-import lm_eval
 import numpy as np
 import optuna
 import questionary
@@ -69,7 +67,6 @@ import rich.traceback
 import torch
 import transformers
 from huggingface_hub import HfApi, ModelCard, ModelCardData
-from lm_eval.models.huggingface import HFLM
 from optuna import Trial, TrialPruned
 from optuna.exceptions import ExperimentalWarning
 from optuna.samplers import TPESampler
@@ -192,6 +189,31 @@ def obtain_export_strategy(
             style=Style([("highlighted", "reverse")]),
         ),
     )
+
+
+def get_cot_prefix_extension(responses: list[str]) -> str | None:
+    """
+    Determine the extension for a closed Chain-of-Thought response prefix,
+    based on responses generated with the closed prefix prepended.
+
+    Returns the common prefix of the responses if it consists entirely of
+    whitespace (the case this check exists for: a prefix missing a trailing
+    newline or similar), and None otherwise.
+
+    Models that generate their own Chain-of-Thought (e.g. Qwen3) start their
+    reasoning near-identically for every prompt, so the common prefix of the
+    responses is then the beginning of the reasoning text. Appending it would
+    put reasoning back into the response prefix and keep the model in CoT
+    mode while writing what Heretic treats as the final answer.
+
+    Ported from p-e-w/heretic PR #501 (fix for #487).
+    """
+    additional_prefix = commonprefix(responses).rstrip(" ")
+
+    if additional_prefix.strip():
+        return None
+
+    return additional_prefix
 
 
 def run():
@@ -433,6 +455,7 @@ def run():
         batch_size = 1
         best_batch_size = -1
         best_performance = -1
+        warmup_needed = True
 
         while batch_size <= settings.max_batch_size:
             print(f"* Trying batch size [bold]{batch_size}[/]... ", end="")
@@ -443,8 +466,13 @@ def run():
             prompts = prompts[:batch_size]
 
             try:
-                # Warmup run to build the computation graph so that part isn't benchmarked.
-                model.get_responses(prompts)
+                if warmup_needed:
+                    # Warmup run to build the computation graph so that part isn't benchmarked.
+                    # Subsequent batch sizes reuse the previous timed run as their warmup,
+                    # since they execute the same kernels; the dedicated warmup passes
+                    # roughly doubled the benchmark's runtime.
+                    model.get_responses(prompts)
+                    warmup_needed = False
 
                 start_time = time.perf_counter()
                 responses = model.get_responses(prompts)
@@ -473,6 +501,12 @@ def run():
             if performance > best_performance:
                 best_batch_size = batch_size
                 best_performance = performance
+            elif performance < 0.8 * best_performance:
+                # Throughput has dropped well below the best batch size found so
+                # far. With the doubling search, larger batch sizes only fall
+                # further behind (or fail outright), so stop here instead of
+                # benchmarking every remaining size.
+                break
 
             batch_size *= 2
 
@@ -624,12 +658,21 @@ def run():
             # is actually complete (e.g. not missing a trailing newline).
             print("* Rechecking with prefix...")
             responses = model.get_responses_batched(response_prefix_test_prompts)
-            additional_prefix = commonprefix(responses).rstrip(" ")
+            additional_prefix = get_cot_prefix_extension(responses)
             if additional_prefix:
                 settings.response_prefix += additional_prefix
                 print(
                     f"* Extended prefix found: [bold]{escape(repr(settings.response_prefix))}[/]"
                 )
+            else:
+                ignored_prefix = commonprefix(responses).rstrip(" ")
+
+                if ignored_prefix:
+                    print(
+                        "* Ignoring non-whitespace common prefix "
+                        f"[bold]{escape(repr(ignored_prefix))}[/] to avoid "
+                        "keeping the model in Chain-of-Thought mode"
+                    )
 
     evaluator = Evaluator(settings, model)
 
@@ -931,6 +974,8 @@ def run():
                     break
 
                 if settings.enable_shell and trial == "shell":
+                    import IPython
+
                     print()
                     print(
                         "[bold blue]This is an IPython shell running inside this Heretic session.[/]"
@@ -1002,6 +1047,12 @@ def run():
             reset_trial_model()
 
             action_loop_active = True
+
+            # Hugging Face token entered interactively during a previous upload
+            # in this session, reused for subsequent uploads (p-e-w/heretic
+            # issue #142). It is only kept in memory; it is never written to
+            # disk or to the settings.
+            hf_token: str | None = None
 
             while action_loop_active:
                 # Ensure a predefined action is only executed once.
@@ -1122,7 +1173,7 @@ def run():
                             # We don't use huggingface_hub.login() because that stores the token on disk,
                             # and since this program will often be run on rented or shared GPU servers,
                             # it's better to not persist credentials.
-                            token = huggingface_hub.get_token()
+                            token = huggingface_hub.get_token() or hf_token
                             if not token:
                                 # NOTE: Unlike for most other values obtained from interactive inputs, it is
                                 #       not possible to set the token via the settings. This is a security
@@ -1142,6 +1193,10 @@ def run():
                             )
                             email = user.get("email", "no email found")
                             print(f"Logged in as [bold]{fullname} ({email})[/]")
+
+                            # The token is valid, so remember it for subsequent
+                            # uploads in this session (p-e-w/heretic issue #142).
+                            hf_token = token
 
                             repo_id = ask_if_unset(
                                 settings.upload_repo_id,
@@ -1463,6 +1518,12 @@ def run():
                                 continue
                             benchmark_original_model = scope == "Benchmark both models"
 
+                            # Imported here rather than at module level because lm_eval
+                            # and its dependency graph are slow to import and are only
+                            # needed when benchmarks are actually run.
+                            import lm_eval
+                            from lm_eval.models.huggingface import HFLM
+
                             hflm = HFLM(
                                 pretrained=model.model,
                                 tokenizer=model.tokenizer,  # ty:ignore[invalid-argument-type]
@@ -1565,4 +1626,4 @@ def main():
             print()
             print("[red]Shutting down...[/]")
         else:
-            raise
+            raise 
