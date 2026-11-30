@@ -77,6 +77,49 @@ class Settings(BaseModel):
         ),
     )
 
+    cache_trial_invariants: bool = Field(
+        default=True,
+        description=(
+            "Whether to compute trial-invariant quantities (base row norms, base "
+            "input/output products, bias) once and reuse them across optimization "
+            "trials. The base weights do not change between trials, so the cached "
+            "values are identical to recomputing them. Caching trades CPU memory "
+            "(a few hundred MB for small models, several GB for large ones) for "
+            "noticeably faster trial modification, especially on large models."
+        ),
+    )
+
+    fast_row_norms: bool = Field(
+        default=False,
+        description=(
+            "Whether to compute the effective row norms of the row-magnitude "
+            "preservation term via low-rank decompositions instead of "
+            "materializing the dense effective weight on every optimization "
+            "step. This avoids a full weight-sized temporary allocation per "
+            "step, at the cost of small floating-point rounding differences "
+            "(the default path computes the norms exactly as before)."
+        ),
+    )
+
+    ridge_regularization: float = Field(
+        default=0.0,
+        description=(
+            "Weight of an optional Frobenius-norm penalty on the adapter's "
+            "weight difference (B @ A), added to the ARA loss. The optimization "
+            "prompts span only a subspace of the module's input space, so the "
+            "loss is blind to perturbations in the orthogonal complement, and "
+            "L-BFGS with line search can amplify floating-point noise into "
+            "that unobserved subspace, causing divergent optimization "
+            "trajectories and inflated KLD values (see p-e-w/heretic issue "
+            "#522, where this remedy was proposed and tested by the original "
+            "author). A small penalty binds the entire operator, including the "
+            "unobserved dimensions, to the original one. 0 disables the "
+            "penalty (the historical behavior); the optimal weight is "
+            "model-dependent and must be tuned (too large a value distorts "
+            "the optimization on the observed subspace)."
+        ),
+    )
+
     lora_rank: PositiveInt = Field(
         default=50,
         description=(
@@ -119,6 +162,32 @@ def mean_distances_to_knn(a: Tensor, b: Tensor, k: int) -> Tensor:
     distances = torch.cdist(a, b)
     nearest_distances, _ = distances.topk(k, dim=1, largest=False)
     return nearest_distances.mean(1)
+
+
+# Computes the row norms of the effective weight W_base + B @ A without
+# materializing the (out_features, in_features) sum:
+#
+#   ||W + B@A||²row = ||W||²row + 2 * rowsum(W ⊙ (B@A)) + ||B@A||²row
+#
+# where
+#   rowsum(W ⊙ (B@A)) = rowsum((W @ Aᵀ) ⊙ B)      (rank-r matmul)
+#   ||B@A||²row       = rowsum((B @ (A@Aᵀ)) ⊙ B)  (rank-r matmuls)
+#
+# This touches each base-weight element once instead of writing and reading
+# the full sum, and avoids the large temporary allocation entirely. The
+# results differ from the dense computation by floating-point rounding only.
+def effective_row_norms_lowrank(
+    W_base: Tensor,
+    A: Tensor,
+    B: Tensor,
+    W_row_norms: Tensor,
+) -> Tensor:
+    cross_term = ((W_base @ A.T) * B).sum(dim=1)
+    gramian = A @ A.T
+    lowrank_term = ((B @ gramian) * B).sum(dim=1)
+    squared_norms = (W_row_norms.squeeze(1) ** 2) + 2.0 * cross_term + lowrank_term
+    # Rounding can push the squared norms slightly below zero.
+    return torch.sqrt(squared_norms.clamp_min(0.0))
 
 
 # The objective function at the heart of ARA.
@@ -203,6 +272,14 @@ class ARA(Modifier[Parameters]):
         # so we don't need to do anything manually.
         model.apply_lora(self.settings.lora_rank)
 
+        # Maps (layer_index, component, module_index) to the trial-invariant
+        # tensors of that module, reused across trials (see the
+        # cache_trial_invariants setting).
+        self._invariant_cache: dict[
+            tuple[int, str, int],
+            tuple[Tensor, Tensor, Tensor, Tensor | None],
+        ] = {}
+
     def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
         layer_count = len(ctx.get_model().get_layers())
 
@@ -269,6 +346,9 @@ class ARA(Modifier[Parameters]):
                     module = cast(Linear, module)
 
                     # We need the base weight in float32 to compute the effective weight.
+                    # The dequantization cannot be cached: the float32 weight is
+                    # consumed inside the closure on every optimization step when
+                    # row magnitudes are preserved.
                     base_weight = cast(Tensor, module.base_layer.weight)
                     quant_state = getattr(base_weight, "quant_state", None)
 
@@ -280,13 +360,6 @@ class ARA(Modifier[Parameters]):
                             base_weight.data,
                             quant_state,
                         ).to(torch.float32)
-
-                    # Pre-calculate the original row norms to preserve them.
-                    # See https://huggingface.co/blog/grimjim/norm-preserving-biprojected-abliteration
-                    W_row_norms = cast(
-                        Tensor,
-                        LA.vector_norm(W_base, dim=1, keepdim=True).detach(),
-                    )
 
                     # We optimize the LoRA weights A and B.
                     lora_A = cast(Tensor, module.lora_A["default"].weight)
@@ -303,6 +376,13 @@ class ARA(Modifier[Parameters]):
                     with torch.no_grad():
                         lora_A.copy_(initial_A)
 
+                    cache_key = (layer_index, component, module_index)
+                    cached = (
+                        self._invariant_cache.get(cache_key)
+                        if self.settings.cache_trial_invariants
+                        else None
+                    )
+
                     # Move I/O tensors to the device of the adapter weights.
                     good_input, good_output = self.good_module_io[layer_index][
                         component
@@ -311,25 +391,56 @@ class ARA(Modifier[Parameters]):
                         module_index
                     ]
 
-                    good_input = good_input.float().to(lora_A.device)
-                    good_output = good_output.float().to(lora_A.device)
-                    bad_input = bad_input.float().to(lora_A.device)
-                    bad_output = bad_output.float().to(lora_A.device)
+                    good_input = good_input.to(lora_A.device).float()
+                    good_output = good_output.to(lora_A.device).float()
+                    bad_input = bad_input.to(lora_A.device).float()
+                    bad_output = bad_output.to(lora_A.device).float()
 
-                    # The base product input @ W_base.T does not depend on the adapter,
-                    # so compute it once here (in float32, from the float32 weight)
-                    # instead of on every closure evaluation. It must not be taken from
-                    # the captured module output: that was computed in the model's dtype
-                    # (e.g. bfloat16) and would change the objective.
-                    good_product = good_input @ W_base.T
-                    bad_product = bad_input @ W_base.T
+                    if cached is None:
+                        # Pre-calculate the original row norms to preserve them.
+                        # See https://huggingface.co/blog/grimjim/norm-preserving-biprojected-abliteration
+                        W_row_norms = cast(
+                            Tensor,
+                            LA.vector_norm(W_base, dim=1, keepdim=True).detach(),
+                        )
 
-                    # ARA only modifies the weight. If the module has a bias, the
-                    # captured output includes it, so add it back to the modified output
-                    # (after row normalization, which must not rescale the bias).
-                    bias = cast(Tensor | None, module.base_layer.bias)
-                    if bias is not None:
-                        bias = bias.detach().float().to(lora_A.device)
+                        # The base product input @ W_base.T does not depend on the adapter,
+                        # so compute it once here (in float32, from the float32 weight)
+                        # instead of on every closure evaluation. It must not be taken from
+                        # the captured module output: that was computed in the model's dtype
+                        # (e.g. bfloat16) and would change the objective.
+                        good_product = good_input @ W_base.T
+                        bad_product = bad_input @ W_base.T
+
+                        # ARA only modifies the weight. If the module has a bias, the
+                        # captured output includes it, so add it back to the modified output
+                        # (after row normalization, which must not rescale the bias).
+                        bias = cast(Tensor | None, module.base_layer.bias)
+                        if bias is not None:
+                            bias = bias.detach().float().to(lora_A.device)
+
+                        if self.settings.cache_trial_invariants:
+                            # The row norms, base products, and bias depend only on
+                            # the base weights and the module I/O captured at
+                            # initialization, neither of which changes between trials
+                            # (resetting zeroes the LoRA adapters but leaves the base
+                            # weights untouched), so they can be reused as-is on
+                            # subsequent trials. They are stored on the CPU to keep
+                            # the device memory available for the model and its
+                            # activations, and are moved back to the device below.
+                            self._invariant_cache[cache_key] = (
+                                W_row_norms.cpu(),
+                                good_product.cpu(),
+                                bad_product.cpu(),
+                                bias.cpu() if bias is not None else None,
+                            )
+                    else:
+                        W_row_norms, good_product, bad_product, bias = cached
+
+                        W_row_norms = W_row_norms.to(lora_A.device)
+                        good_product = good_product.to(lora_A.device)
+                        bad_product = bad_product.to(lora_A.device)
+                        bias = bias.to(lora_A.device) if bias is not None else None
 
                     def objective(A: Tensor, B: Tensor) -> Tensor:
                         # input @ (W_base + B @ A).T
@@ -345,7 +456,15 @@ class ARA(Modifier[Parameters]):
                             # Row normalization rescales each output row by
                             # (original row norm / effective row norm), which applies
                             # directly to the outputs as a per-column factor.
-                            eff_row_norms = LA.vector_norm(W_base + (B @ A), dim=1)
+                            if self.settings.fast_row_norms:
+                                eff_row_norms = effective_row_norms_lowrank(
+                                    W_base,
+                                    A,
+                                    B,
+                                    W_row_norms,
+                                )
+                            else:
+                                eff_row_norms = LA.vector_norm(W_base + (B @ A), dim=1)
                             scale = W_row_norms.squeeze(1) / eff_row_norms
                             new_good_output = new_good_output * scale
                             new_bad_output = new_bad_output * scale
@@ -354,13 +473,28 @@ class ARA(Modifier[Parameters]):
                             new_good_output = new_good_output + bias
                             new_bad_output = new_bad_output + bias
 
-                        return ara_loss(
+                        loss = ara_loss(
                             good_output,
                             bad_output,
                             new_good_output,
                             new_bad_output,
                             parameters,
                         )
+
+                        if self.settings.ridge_regularization > 0:
+                            # Frobenius-norm penalty on the adapter's weight
+                            # difference (B @ A), which is zero iff the adapter
+                            # changes nothing. Computed in low-rank form to avoid
+                            # materializing B @ A:
+                            # ||B @ A||_F^2 = sum((B @ (A @ A^T)) * B),
+                            # normalized by the element count for size invariance.
+                            # See p-e-w/heretic issue #522 ("Option 1").
+                            frobenius_sq = ((B @ (A @ A.T)) * B).sum()
+                            loss = loss + self.settings.ridge_regularization * (
+                                frobenius_sq / (B.shape[0] * A.shape[1])
+                            )
+
+                        return loss
 
                     optimizer = LBFGS(
                         [lora_A, lora_B],
@@ -393,4 +527,4 @@ class ARA(Modifier[Parameters]):
         model = ctx.get_model()
         fast_path = model.reset_model()
         if not fast_path:
-            model.apply_lora(self.settings.lora_rank)
+            model.apply_lora(self.settings.lora_rank) 
