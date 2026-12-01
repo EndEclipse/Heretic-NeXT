@@ -437,6 +437,19 @@ class Settings(BaseSettings):
         exclude=True,
     )
 
+    response_log_dir: str | None = Field(
+        default=None,
+        description=(
+            'Directory to write "responses.jsonl" to, e.g. "responses". Each '
+            "row records the prompts, responses, thinking traces, and "
+            "per-prompt verdicts of one scorer evaluation, enabling offline "
+            "analysis of scorer behavior without parsing console output. "
+            "Disabled by default. WARNING: for typical configurations the log "
+            "contains harmful prompts and model responses."
+        ),
+        exclude=True,
+    )
+
     modified_model_type: str = Field(
         default="decensored",
         description="Adjective describing the type of model produced by the configuration.",
@@ -643,4 +656,4 @@ class InitOnlySettings(Settings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
-        return (init_settings,)
+        return (init_settings,) 
