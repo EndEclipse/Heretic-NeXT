@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from .config import DatasetSpecification, ScorerConfig, Settings
 from .model import Model
 from .plugin import Context, is_builtin_plugin, load_plugin
+from .response_log import ResponseLogger
 from .scorer import Score, Scorer
 from .utils import parse_study_direction, print
 
@@ -35,6 +36,17 @@ class Evaluator:
         self.settings = settings
         self.model = model
         self._scorer_entries: list[ScorerEntry] = []
+        # Shared response logger: one instance for the whole run, so dataset
+        # specifications registered in the init context remain available in
+        # per-trial contexts, and all rows end up in a single JSONL file.
+        self.response_logger = ResponseLogger(
+            settings.response_log_dir,
+            model_info={
+                "model": settings.model,
+                "dtypes": settings.dtypes,
+                "seed": settings.seed,
+            },
+        )
 
         print()
         print("Loading and initializing scorers...")
@@ -107,7 +119,11 @@ class Evaluator:
             )
 
         # Run scorer init hooks.
-        ctx = Context(settings=self.settings, model=self.model)
+        ctx = Context(
+            settings=self.settings,
+            model=self.model,
+            response_logger=self.response_logger,
+        )
 
         for entry in self._scorer_entries:
             entry.scorer.init(ctx)
@@ -138,17 +154,20 @@ class Evaluator:
             is_builtin_plugin(entry.config.plugin) for entry in self._scorer_entries
         )
 
-    def get_scores(self) -> list[tuple[str, Score]]:
+    def get_scores(self, trial_index: int | str | None = None) -> list[tuple[str, Score]]:
         """
         Run all scorers and return their scores and names
+
+        Args:
+            trial_index: Index of the optimization trial being scored, or a
+                string label for non-trial evaluations (e.g. "evaluate_model").
+                Recorded in response-log rows.
 
         Returns:
             List of `Score` from each scorer and its name.
         """
-        ctx = Context(settings=self.settings, model=self.model)
-        return [
-            (entry.name, entry.scorer.get_score(ctx)) for entry in self._scorer_entries
-        ]
+        phase = str(trial_index) if trial_index is not None else "unattributed"
+        return self._run_scorers("get_score", phase=phase)
 
     def get_baseline_scores(self) -> list[tuple[str, Score]]:
         """
@@ -157,11 +176,37 @@ class Evaluator:
         Returns:
             List of `Score` from each scorer and its name.
         """
-        ctx = Context(settings=self.settings, model=self.model)
-        return [
-            (entry.name, entry.scorer.get_baseline_score(ctx))
-            for entry in self._scorer_entries
-        ]
+        return self._run_scorers("get_baseline_score", phase="baseline")
+
+    def _run_scorers(
+        self, method_name: str, phase: str
+    ) -> list[tuple[str, Score]]:
+        """
+        Run one method (`get_score` or `get_baseline_score`) on all scorers,
+        tagging each evaluation with the given phase in the response log.
+        """
+        ctx = Context(
+            settings=self.settings,
+            model=self.model,
+            response_logger=self.response_logger,
+        )
+        self.response_logger.set_phase(phase)
+
+        results: list[tuple[str, Score]] = []
+        for entry in self._scorer_entries:
+            ctx.current_scorer = entry.name
+            ctx.current_plugin = entry.config.plugin
+            score: Score | None = None
+            try:
+                score = getattr(entry.scorer, method_name)(ctx)
+                results.append((entry.name, score))
+            finally:
+                # Flush even when a scorer raises, so rows generated up to
+                # the failure point are not lost.
+                self.response_logger.flush(
+                    score_value=score.value if score is not None else None
+                )
+        return results
 
     def get_paired_score_records(
         self, scores: list[tuple[str, Score]]
@@ -236,4 +281,4 @@ class Evaluator:
         Write the settings of all scorers to the global configuration.
         """
         for entry in self._scorer_entries:
-            entry.scorer.write_settings_to_config("scorer", entry.config.instance_name)
+            entry.scorer.write_settings_to_config("scorer", entry.config.instance_name) 
