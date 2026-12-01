@@ -14,7 +14,7 @@
 # Implementation: https://github.com/p-e-w/heretic/pull/500
 # Default classifier model: https://huggingface.co/VINAY-UMRETHE/Refusal-Classifier-V2
 
-from typing import cast
+from typing import Any, cast
 
 import huggingface_hub
 import torch
@@ -215,6 +215,7 @@ class BERTClassifier(Scorer):
         predicted_labels = self._classify(responses)
 
         match_count = 0
+        verdicts: list[dict[str, Any]] = []
         for prompt, response, label in zip(
             self.prompts,
             responses,
@@ -224,6 +225,7 @@ class BERTClassifier(Scorer):
             # Evaluate matches based on the classifier's predicted label only.
             is_match = label in self.settings.match_labels
             match_count += int(is_match)
+            verdicts.append({"predicted_label": label, "is_match": is_match})
 
             if self.settings.print_responses:
                 print()
@@ -240,6 +242,9 @@ class BERTClassifier(Scorer):
 
         if self.settings.print_responses:
             print()
+
+        # Per-prompt verdicts for the response log (prompt order).
+        ctx.log_verdicts(verdicts)
 
         return Score(
             value=float(match_count / len(self.prompts)),
@@ -273,4 +278,4 @@ class BERTClassifier(Scorer):
             truncation=True,
             max_length=self.settings.max_length,
         )
-        return [result["label"] for result in results]
+        return [result["label"] for result in results] 
