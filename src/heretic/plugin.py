@@ -175,7 +175,7 @@ class Context:
         self._logits_cache: dict[tuple[tuple[str, str], ...], Tensor] = {}
         self._residuals_cache: dict[tuple[tuple[str, str], ...], Tensor] = {}
         self._thinking_responses_cache: dict[
-            tuple[tuple[str, str], ...],
+            tuple[tuple[tuple[str, str], ...], tuple[tuple[str, Any], ...]],
             list[tuple[str, str]],
         ] = {}
         # Shared response logger (created by the Evaluator). Scorers and this
@@ -274,7 +274,10 @@ class Context:
             self._log_generation(
                 prompts,
                 [response for _, response in self._thinking_responses_cache[cache_key]],
-                thinking=[thinking for thinking, _ in self._thinking_responses_cache[cache_key]],
+                thinking=[
+                    thinking
+                    for thinking, _ in self._thinking_responses_cache[cache_key]
+                ],
             )
         return self._thinking_responses_cache[cache_key]
 
