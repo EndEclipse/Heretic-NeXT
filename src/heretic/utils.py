@@ -303,6 +303,36 @@ def batchify(items: list[T], batch_size: int) -> list[list[T]]:
     return [items[i : i + batch_size] for i in range(0, len(items), batch_size)]
 
 
+def split_thinking_response(
+    text: str,
+    chain_of_thought_blocks: list[tuple[str, str]],
+) -> tuple[str, str]:
+    """
+    Split a raw model response into (thinking, final response).
+
+    The response is expected to contain one Chain-of-Thought block from
+    `chain_of_thought_blocks` (the setting Heretic also uses for CoT skip),
+    for example "<think>reasoning</think>answer". The block initializer is
+    stripped from the start of the thinking part if present. Decoding must
+    keep special tokens (skip_special_tokens=False), because the block
+    markers may be special tokens.
+
+    Returns ("", text) if no CoT finalizer is found, meaning the model did
+    not produce a detectable thinking block; the whole text is then treated
+    as the final response.
+    """
+    for initializer, finalizer in chain_of_thought_blocks:
+        index = text.find(finalizer)
+        if index == -1:
+            continue
+
+        thinking = text[:index].removeprefix(initializer)
+
+        return thinking.strip(), text[index + len(finalizer) :].lstrip()
+
+    return "", text
+
+
 def get_readme_intro(
     settings: Settings,
     modifier: Modifier[Any],
@@ -807,4 +837,4 @@ def upload_reproduce_folder(
                     path_in_repo=f"reproduce/{file_path.name}",
                     repo_id=repo_id,
                     token=token,
-                )
+                ) 
