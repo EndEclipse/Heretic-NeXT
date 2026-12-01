@@ -85,10 +85,29 @@ scorers = [
 # and this list must contain exactly one entry.
 modifiers = [
     { plugin = "heretic.modifiers.ara.ARA" },
+    # Hardened-model variant of abliteration: adaptive multi-phase
+    # re-estimation, joint direction stacks, DIM/SVD estimator ensemble,
+    # and planted-decoy detection/neutralization. Defeats DDO
+    # (arXiv:2609.16204), AMRA (arXiv:2608.18093), multi-directional refusal
+    # (arXiv:2511.08379), and ablation-trained refusal (arXiv:2509.15202,
+    # arXiv:2505.19056, arXiv:2504.18872). Settings live in the
+    # [modifier.HardenedAbliteration] table when selected.
+    # { plugin = "heretic.modifiers.hardened.HardenedAbliteration" },
 ]
 
 # Number of trials to run during optimization.
 n_trials = 100
+
+# Trials without an improvement of the primary refusal objective after which
+# the modifier is put into the "escalate" phase (alignment hardening
+# suspected). 0 disables escalation. Works with any modifier that implements
+# the set_search_phase hook, e.g. the HardenedAbliteration modifier below.
+# escalation_patience = 25
+
+# Fraction of the baseline refusal objective that the best trial may still
+# retain for the final report to warn that the model appears
+# alignment-hardened.
+# hardened_report_threshold = 0.5
 
 # Number of trials that use random sampling for the purpose of exploration.
 n_startup_trials = 30
