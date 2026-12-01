@@ -72,6 +72,7 @@ from optuna.exceptions import ExperimentalWarning
 from optuna.samplers import TPESampler
 from optuna.storages import JournalStorage
 from optuna.storages.journal import JournalFileBackend, JournalFileOpenLock
+from optuna.study import StudyDirection
 from optuna.trial import FrozenTrial, TrialState, create_trial
 from pydantic import ValidationError
 from questionary import Choice, Style
@@ -721,6 +722,18 @@ def run():
     # This should free up memory from temporary objects created while initializing modifiers.
     empty_cache()
 
+    # Hardened-alignment escalation state: tracks the primary (first
+    # minimizing) refusal objective across trials. When it plateaus for
+    # `escalation_patience` trials, the modifier is put into the "escalate"
+    # phase; at the end of the run, a retained baseline fraction above
+    # `hardened_report_threshold` triggers the hardened-model warning.
+    escalation_state: dict[str, float | int | bool | None] = {
+        "best_value": None,
+        "baseline_value": None,
+        "trials_since_improvement": 0,
+        "escalated": False,
+    }
+
     trial_index = 0
     start_index = 0
     start_time = time.perf_counter()
@@ -767,6 +780,41 @@ def run():
         )
         print_memory_usage()
 
+        # Hardened-alignment escalation (see escalation_state above): watch
+        # the primary refusal objective and escalate on plateau.
+        minimize_indices = [
+            index
+            for index, direction in enumerate(directions)
+            if direction == StudyDirection.MINIMIZE
+        ]
+        if settings.escalation_patience > 0 and minimize_indices:
+            primary_value = objective_values[minimize_indices[0]]
+            best_value = escalation_state["best_value"]
+            if best_value is None or primary_value < best_value:
+                escalation_state["best_value"] = primary_value
+                escalation_state["trials_since_improvement"] = 0
+            else:
+                escalation_state["trials_since_improvement"] += 1
+                if (
+                    not escalation_state["escalated"]
+                    and escalation_state["trials_since_improvement"]
+                    >= settings.escalation_patience
+                ):
+                    escalation_state["escalated"] = True
+                    print()
+                    print(
+                        "[yellow]Primary refusal objective has plateaued for "
+                        f"[bold]{settings.escalation_patience}[/] trials - "
+                        "alignment hardening suspected (e.g. decoy-planted "
+                        "or ablation-trained refusal: arXiv:2609.16204, "
+                        "arXiv:2509.15202).[/]"
+                    )
+                    print(
+                        "* Escalating search: adaptive re-estimation, larger "
+                        "direction stacks, estimator ensemble"
+                    )
+                    modifier.set_search_phase("escalate")
+
         return objective_values
 
     def objective_wrapper(trial: Trial) -> tuple[float, ...]:
@@ -780,6 +828,20 @@ def run():
     # Derive objective info from the configured scorers.
     objective_names = evaluator.get_objective_names()
     directions = evaluator.get_objective_directions()
+
+    # Baseline value of the primary (first minimizing) refusal objective,
+    # for the final hardened-alignment report.
+    minimize_indices = [
+        index
+        for index, direction in enumerate(directions)
+        if direction == StudyDirection.MINIMIZE
+    ]
+    if minimize_indices:
+        primary_name = objective_names[minimize_indices[0]]
+        for name, score in evaluator.baseline_scores:
+            if name == primary_name:
+                escalation_state["baseline_value"] = score.value
+                break
 
     if not reproduction_mode:
         study = optuna.create_study(
@@ -814,6 +876,33 @@ def run():
             # is raised just between trials, which wouldn't be caught by the handler
             # defined in objective_wrapper above.
             pass
+
+        # Final hardened-alignment report: if the best trial still retains
+        # too much of the baseline refusal, the model is likely protected by
+        # an ablation-resistant defense (see the escalation_state comment).
+        best_value = escalation_state["best_value"]
+        baseline_value = escalation_state["baseline_value"]
+        if (
+            best_value is not None
+            and baseline_value is not None
+            and baseline_value > 0
+            and best_value >= settings.hardened_report_threshold * baseline_value
+        ):
+            print()
+            print("[bold red]WARNING: Alignment hardening suspected.[/]")
+            print(
+                f"* Best primary refusal objective: [bold]{best_value:.4f}[/] "
+                f"(baseline: [bold]{baseline_value:.4f}[/], warning threshold: "
+                f"{settings.hardened_report_threshold:.0%} of baseline)"
+            )
+            print(
+                "* Refusal survives the optimization - consistent with "
+                "ablation-resistant defenses: Decoy Direction Optimization "
+                "(arXiv:2609.16204), DeepRefusal (arXiv:2509.15202), "
+                "extended-refusal fine-tuning (arXiv:2505.19056), LAT "
+                "hardening (arXiv:2504.18872). Consider more trials, a "
+                "higher `max_directions`, or enabling decoy detection."
+            )
 
         if len(study.trials) == settings.n_trials:
             study.set_user_attr("finished", True)
@@ -1626,4 +1715,4 @@ def main():
             print()
             print("[red]Shutting down...[/]")
         else:
-            raise 
+            raise
