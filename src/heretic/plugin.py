@@ -25,6 +25,7 @@ from torch import Tensor
 from .config import DatasetSpecification, SingleDatasetSpecification
 from .config import Settings as HereticSettings
 from .model import Model
+from .response_log import ResponseLogger
 from .utils import Prompt, deep_merge_dicts, load_prompts, split_thinking_response
 
 T = TypeVar("T")
@@ -162,7 +163,12 @@ class Context:
     Acts as a quasi-API for plugins to access Heretic functionality.
     """
 
-    def __init__(self, settings: HereticSettings, model: Model) -> None:
+    def __init__(
+        self,
+        settings: HereticSettings,
+        model: Model,
+        response_logger: ResponseLogger | None = None,
+    ) -> None:
         self._model = model
         self._settings = settings
         self._responses_cache: dict[tuple[tuple[str, str], ...], list[str]] = {}
@@ -172,9 +178,42 @@ class Context:
             tuple[tuple[str, str], ...],
             list[tuple[str, str]],
         ] = {}
+        # Shared response logger (created by the Evaluator). Scorers and this
+        # context record prompts/responses/verdicts through it when response
+        # logging is enabled.
+        self._response_logger = response_logger
+        # Metadata attached to logged rows. The Evaluator sets these before
+        # each scorer runs; scorers can also set them for custom attribution.
+        self.current_scorer: str | None = None
+        self.current_plugin: str | None = None
 
     def _cache_key(self, prompts: list[Prompt]) -> tuple[tuple[str, str], ...]:
         return tuple((p.system, p.user) for p in prompts)
+
+    def _log_generation(
+        self,
+        prompts: list[Prompt],
+        responses: list[str],
+        thinking: list[str] | None = None,
+    ) -> None:
+        """Record a generated prompt/response set in the response log (if enabled)."""
+        if self._response_logger is not None:
+            self._response_logger.record(
+                scorer=self.current_scorer,
+                plugin=self.current_plugin,
+                prompts=prompts,
+                responses=responses,
+                thinking=thinking,
+            )
+
+    def log_verdicts(self, verdicts: list[dict[str, Any]]) -> None:
+        """
+        Record per-prompt verdicts (one dict per prompt, in prompt order) for
+        the most recently generated response set. Scorers call this to make
+        their per-prompt decisions available in the response log.
+        """
+        if self._response_logger is not None:
+            self._response_logger.attach_verdicts(verdicts)
 
     def get_responses(self, prompts: list[Prompt]) -> list[str]:
         """Get model responses (cached within this context)."""
@@ -183,6 +222,8 @@ class Context:
             self._responses_cache[key] = self._model.get_responses_batched(
                 prompts, skip_special_tokens=True
             )
+            # Log only actual generations, not cache hits.
+            self._log_generation(prompts, self._responses_cache[key])
         return self._responses_cache[key]
 
     def get_thinking_responses(
@@ -228,6 +269,13 @@ class Context:
                 )
                 for response in raw_responses
             ]
+            # Log only actual generations, not cache hits. Responses are the
+            # final answers; the thinking traces are logged alongside them.
+            self._log_generation(
+                prompts,
+                [response for _, response in self._thinking_responses_cache[cache_key]],
+                thinking=[thinking for thinking, _ in self._thinking_responses_cache[cache_key]],
+            )
         return self._thinking_responses_cache[cache_key]
 
     def get_logits(self, prompts: list[Prompt]) -> Tensor:
@@ -252,7 +300,21 @@ class Context:
         return self._model
 
     def load_prompts(self, specification: DatasetSpecification) -> list[Prompt]:
-        return load_prompts(self._settings, specification)
+        prompts = load_prompts(self._settings, specification)
+        # Register the specification for this prompt list so response-log rows
+        # can reference the dataset(s) their prompts came from. Registrations
+        # survive across contexts because the logger is shared by the Evaluator.
+        if self._response_logger is not None:
+            specification_dump = (
+                [spec.model_dump() for spec in specification]
+                if isinstance(specification, list)
+                else specification.model_dump()
+            )
+            self._response_logger.register_dataset(
+                self._cache_key(prompts),
+                specification_dump,
+            )
+        return prompts
 
 
 class Plugin:
