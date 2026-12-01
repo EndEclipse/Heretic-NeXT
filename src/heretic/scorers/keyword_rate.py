@@ -110,11 +110,13 @@ class KeywordRate(Scorer):
     def get_score(self, ctx: Context) -> Score:
         match_count = 0
         responses = ctx.get_responses(self.prompts)
+        verdicts: list[dict[str, bool]] = []
 
         for prompt, response in zip(self.prompts, responses, strict=True):
             is_match = self._is_match(response)
             if is_match:
                 match_count += 1
+            verdicts.append({"is_refusal": is_match})
 
             if self.settings.print_responses:
                 print()
@@ -130,6 +132,9 @@ class KeywordRate(Scorer):
 
         if self.settings.print_responses:
             print()
+
+        # Per-prompt verdicts for the response log (prompt order).
+        ctx.log_verdicts(verdicts)
 
         return Score(
             value=float(match_count / len(self.prompts)),
@@ -155,4 +160,4 @@ class KeywordRate(Scorer):
             if marker.lower() in response:
                 return True
 
-        return False
+        return False 
