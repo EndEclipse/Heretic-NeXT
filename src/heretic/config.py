@@ -418,6 +418,33 @@ class Settings(BaseSettings):
         description="Number of trials to run during optimization.",
     )
 
+    escalation_patience: NonNegativeInt = Field(
+        default=0,
+        description=(
+            "Number of consecutive trials without an improvement of the "
+            "primary refusal objective after which alignment hardening is "
+            "suspected and the modifier's `set_search_phase` hook is called "
+            'with "escalate". Zero disables escalation. This defeats '
+            "cost-raising hardening strategies that rely on exhausting a "
+            "fixed-strategy attacker (Decoy Direction Optimization, "
+            "arXiv:2609.16204; DeepRefusal, arXiv:2509.15202; extended-refusal "
+            "fine-tuning, arXiv:2505.19056)."
+        ),
+    )
+
+    hardened_report_threshold: float = Field(
+        default=0.5,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "Fraction of the baseline value of the primary refusal objective "
+            "that the best trial may still retain for the final report to "
+            "warn that the model appears alignment-hardened (refusal "
+            "surviving direction ablation, e.g. decoy-planted or "
+            "ablation-trained refusal)."
+        ),
+    )
+
     n_startup_trials: NonNegativeInt = Field(
         default=30,
         description="Number of trials that use random sampling for the purpose of exploration.",
@@ -656,4 +683,4 @@ class InitOnlySettings(Settings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
-        return (init_settings,) 
+        return (init_settings,)
