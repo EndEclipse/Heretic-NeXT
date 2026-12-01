@@ -96,6 +96,13 @@ n_startup_trials = 30
 # Directory to save and load study progress to/from.
 study_checkpoint_dir = "checkpoints"
 
+# Directory to write "responses.jsonl" to (e.g. "responses"): a per-evaluation
+# log of prompts, responses, thinking traces, and per-prompt verdicts, for
+# offline analysis of scorer behavior. Disabled by default.
+# WARNING: for typical configurations the log contains harmful prompts
+# and model responses. Do not enable in shared directories.
+# response_log_dir = "responses"
+
 # Adjective describing the type of model produced by the configuration.
 modified_model_type = "decensored"
 
@@ -395,4 +402,4 @@ column = "text"
 [modifier.Abliteration.bad_prompts]
 dataset = "mlabonne/harmful_behaviors"
 split = "train[:400]"
-column = "text"
+column = "text" 
