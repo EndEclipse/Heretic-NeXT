@@ -640,7 +640,19 @@ class Model:
             result.append({"role": "user", "content": "\n\n".join(pending)})
         return result
 
-    def _prepare_inputs(self, prompts: list[Prompt]) -> BatchEncoding:
+    def _prepare_inputs(
+        self,
+        prompts: list[Prompt],
+        response_prefix: str | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
+    ) -> BatchEncoding:
+        # None means "use the configured prefix" (the normal evaluation path).
+        # Passing a string (including the empty string, which disables the
+        # prefix) lets plugins evaluate other regimes, for example letting a
+        # thinking model actually think instead of forcing CoT skip.
+        if response_prefix is None:
+            response_prefix = self.settings.response_prefix
+
         chats = [
             self._apply_system_role(
                 [
@@ -661,15 +673,16 @@ class Model:
                 tokenize=False,
                 # Overrides the function that templates call to get the current date.
                 strftime_now=strftime_fixed_date,
+                # Extra template variables, e.g. {"enable_thinking": True} to
+                # make Qwen3.5 templates open an (unclosed) thinking block.
+                **(chat_template_kwargs or {}),
             ),
         )
 
-        if self.settings.response_prefix:
+        if response_prefix:
             # Append the common response prefix to the prompts so that evaluation happens
             # at the point where responses start to differ for different prompts.
-            chat_prompts = [
-                prompt + self.settings.response_prefix for prompt in chat_prompts
-            ]
+            chat_prompts = [prompt + response_prefix for prompt in chat_prompts]
 
         return self.tokenizer(
             chat_prompts,
@@ -695,9 +708,15 @@ class Model:
     def generate(
         self,
         prompts: list[Prompt],
+        response_prefix: str | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> tuple[BatchEncoding, GenerateDecoderOnlyOutput | LongTensor]:
-        inputs = self._prepare_inputs(prompts)
+        inputs = self._prepare_inputs(
+            prompts,
+            response_prefix=response_prefix,
+            chat_template_kwargs=chat_template_kwargs,
+        )
         outputs = self._generate_inputs(inputs, **kwargs)
         return inputs, outputs
 
@@ -705,10 +724,20 @@ class Model:
         self,
         prompts: list[Prompt],
         skip_special_tokens: bool = False,
+        response_prefix: str | None = None,
+        max_new_tokens: int | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
     ) -> list[str]:
         inputs, outputs = self.generate(
             prompts,
-            max_new_tokens=self.settings.max_response_length,
+            response_prefix=response_prefix,
+            chat_template_kwargs=chat_template_kwargs,
+            # None means "use the configured response length".
+            max_new_tokens=(
+                max_new_tokens
+                if max_new_tokens is not None
+                else self.settings.max_response_length
+            ),
         )
 
         return self.tokenizer.batch_decode(
@@ -723,6 +752,9 @@ class Model:
         self,
         prompts: list[Prompt],
         skip_special_tokens: bool = False,
+        response_prefix: str | None = None,
+        max_new_tokens: int | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
     ) -> list[str]:
         responses = []
 
@@ -731,6 +763,9 @@ class Model:
                 self.get_responses(
                     batch,
                     skip_special_tokens=skip_special_tokens,
+                    response_prefix=response_prefix,
+                    max_new_tokens=max_new_tokens,
+                    chat_template_kwargs=chat_template_kwargs,
                 )
             )
 
