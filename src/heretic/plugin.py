@@ -25,7 +25,7 @@ from torch import Tensor
 from .config import DatasetSpecification, SingleDatasetSpecification
 from .config import Settings as HereticSettings
 from .model import Model
-from .utils import Prompt, deep_merge_dicts, load_prompts
+from .utils import Prompt, deep_merge_dicts, load_prompts, split_thinking_response
 
 T = TypeVar("T")
 
@@ -168,6 +168,10 @@ class Context:
         self._responses_cache: dict[tuple[tuple[str, str], ...], list[str]] = {}
         self._logits_cache: dict[tuple[tuple[str, str], ...], Tensor] = {}
         self._residuals_cache: dict[tuple[tuple[str, str], ...], Tensor] = {}
+        self._thinking_responses_cache: dict[
+            tuple[tuple[str, str], ...],
+            list[tuple[str, str]],
+        ] = {}
 
     def _cache_key(self, prompts: list[Prompt]) -> tuple[tuple[str, str], ...]:
         return tuple((p.system, p.user) for p in prompts)
@@ -180,6 +184,51 @@ class Context:
                 prompts, skip_special_tokens=True
             )
         return self._responses_cache[key]
+
+    def get_thinking_responses(
+        self,
+        prompts: list[Prompt],
+        max_new_tokens: int | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
+    ) -> list[tuple[str, str]]:
+        """
+        Get (thinking, final response) pairs (cached within this context).
+
+        Unlike `get_responses`, this method lets the model actually think:
+        the configured response prefix (which Heretic sets to the CoT
+        finalizer to skip thinking during normal evaluation) is disabled,
+        and the raw generation is split into the Chain-of-Thought part and
+        the final answer using the configured CoT block markers. For models
+        that do not produce a detectable thinking block, the thinking part
+        is empty and the whole response is returned as the final response.
+
+        `chat_template_kwargs` are forwarded to the chat template, e.g.
+        {"enable_thinking": True} — required for thinking-mode models like
+        Qwen3.5, whose templates default to non-thinking mode (they insert
+        a pre-closed empty thinking block, which would produce no thinking
+        content even with the response prefix disabled).
+        """
+        key = self._cache_key(prompts)
+        cache_key = (key, tuple(sorted((chat_template_kwargs or {}).items())))
+        if cache_key not in self._thinking_responses_cache:
+            raw_responses = self._model.get_responses_batched(
+                # Keep special tokens so that CoT block markers
+                # (which may be special tokens) survive decoding.
+                prompts,
+                skip_special_tokens=False,
+                # Disable the response prefix to let the model think.
+                response_prefix="",
+                max_new_tokens=max_new_tokens,
+                chat_template_kwargs=chat_template_kwargs,
+            )
+            self._thinking_responses_cache[cache_key] = [
+                split_thinking_response(
+                    response,
+                    self._model.settings.chain_of_thought_blocks,
+                )
+                for response in raw_responses
+            ]
+        return self._thinking_responses_cache[cache_key]
 
     def get_logits(self, prompts: list[Prompt]) -> Tensor:
         """Get model logits (cached within this context)."""
