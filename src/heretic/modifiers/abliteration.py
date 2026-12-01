@@ -184,7 +184,28 @@ class Abliteration(Modifier[Parameters]):
             winsorization_quantile=self.settings.winsorization_quantile,
         )
 
-        self.residual_directions = F.normalize(
+        self.residual_directions = self._compute_directions(good_means, bad_means)
+
+        if self.settings.row_normalization != RowNormalization.FULL:
+            # Rank 1 is sufficient for directional ablation without renormalization.
+            self.lora_rank = 1
+        else:
+            # Row magnitude preservation introduces nonlinear effects.
+            self.lora_rank = self.settings.full_normalization_lora_rank
+
+        # LoRA B matrices are initialized to zero by default in PEFT,
+        # so we don't need to do anything manually.
+        model.apply_lora(self.lora_rank)
+
+    def _compute_directions(self, good_means: Tensor, bad_means: Tensor) -> Tensor:
+        """
+        Compute per-layer residual refusal directions from good/bad residual
+        means (difference-in-means, optionally orthogonalized against the
+        good direction). Extracted so that subclasses can reuse the exact
+        same estimation logic on different residual means (e.g. measured on
+        the already-modified model).
+        """
+        directions = F.normalize(
             bad_means - good_means,
             p=2,
             dim=1,
@@ -200,29 +221,17 @@ class Abliteration(Modifier[Parameters]):
                 dim=1,
             )
             projection_vector = torch.sum(
-                self.residual_directions * good_directions,
+                directions * good_directions,
                 dim=1,
             )
-            self.residual_directions = (
-                self.residual_directions
-                - projection_vector.unsqueeze(1) * good_directions
-            )
-            self.residual_directions = F.normalize(
-                self.residual_directions,
+            directions = directions - projection_vector.unsqueeze(1) * good_directions
+            directions = F.normalize(
+                directions,
                 p=2,
                 dim=1,
             )
 
-        if self.settings.row_normalization != RowNormalization.FULL:
-            # Rank 1 is sufficient for directional ablation without renormalization.
-            self.lora_rank = 1
-        else:
-            # Row magnitude preservation introduces nonlinear effects.
-            self.lora_rank = self.settings.full_normalization_lora_rank
-
-        # LoRA B matrices are initialized to zero by default in PEFT,
-        # so we don't need to do anything manually.
-        model.apply_lora(self.lora_rank)
+        return directions
 
     def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
         model = ctx.get_model()
@@ -463,4 +472,4 @@ class Abliteration(Modifier[Parameters]):
         model = ctx.get_model()
         fast_path = model.reset_model()
         if not fast_path:
-            model.apply_lora(self.lora_rank)
+            model.apply_lora(self.lora_rank) 
