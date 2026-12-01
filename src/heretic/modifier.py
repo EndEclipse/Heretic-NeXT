@@ -97,6 +97,18 @@ class Modifier(Plugin, ABC, Generic[Parameters]):
             trial.user_attrs["parameters"]
         ).to_presentation_dict()
 
+    def set_search_phase(self, phase: str) -> None:
+        """
+        Inform the modifier that the search phase changed.
+
+        Called by the optimization driver (see `escalation_patience` in the
+        settings) when, for example, the refusal-reduction objective plateaus
+        and alignment hardening is suspected. The default implementation does
+        nothing; modifiers that adapt their parameter suggestions to search
+        progress can override it. Phases used by the driver: "explore"
+        (default) and "escalate".
+        """
+
 
 @dataclass
 class ModifierEntry:
@@ -182,4 +194,4 @@ def load_and_init_modifiers(
     for entry in modifier_entries:
         entry.modifier.init(ctx)
 
-    return modifier_entries
+    return modifier_entries 
